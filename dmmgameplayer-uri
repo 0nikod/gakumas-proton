@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# DMM GAMES PLAYER URI handler for Bottles Flatpak.
+# Usage: dmm-bottles-uri.sh --check
+#        dmm-bottles-uri.sh 'dmmgameplayer://view/page?code=TEST'
+# Optional: DMM_BOTTLE=DMM-Clean
+# Never log actual callback URIs: they can contain authentication credentials.
+
+### 2. 转发脚本 (`dmmgameplayer-uri`) 的核心机制
+
+# 当从 Wine 内的 DMM 发起网页登录时，Linux 浏览器完成认证后会唤起 `dmmgameplayer://` 协议。若使用 `flatpak run` 启动新进程接收该 URI，回调进程会处于独立的挂载命名空间，导致向 DMM 主窗口的单实例交接失败。
+# 本转发脚本直接定位进程并注入现有沙箱，处理流程如下：
+#
+# 1. **精准定位主进程宿主机 PID**：扫描 `/proc`，匹配 `WINEPREFIX` 为目标 Bottle 的 `DMMGamePlayer.exe` 进程，同时排除带 `--type=` 的 Electron 子进程以及携带旧 `dmmgameplayer://` 参数的残留回调进程。
+#
+# 2. **进入现有沙箱 (`flatpak enter "$PID"`)**：确保回调进程与 DMM 主窗口处于同一 Flatpak 挂载命名空间。
+#
+# 3. **清理失效的 Wine 内部变量**：进入已有进程环境会继承失效的文件描述符（导致 `wine: Bad server socket`），必须在调用前通过 `env -u` 显式移除 `WINESERVERSOCKET`、`WINELOADERNOEXEC` 与 `WINEPRELOADRESERVE`。
+#
+# 4. **安全加载 `standalone` 环境**：Bottles 导出的 `standalone` 脚本末尾会执行 `"$@"`，因此必须先将 Prefix 与 URI 存入局部变量，执行 `set --` 清空位置参数后再 `source "$prefix/standalone"`，最后用同一 Runner 直接调用 `DMMGamePlayer.exe "$uri"`。
+
+
+set -u
+
+BOTTLE="${DMM_BOTTLE:-DMMGamePlayer}"
+ROOT="$HOME/.var/app/com.usebottles.bottles/data/bottles/bottles"
+PREFIX="$ROOT/$BOTTLE"
+APPID="com.usebottles.bottles"
+
+fail() {
+    printf 'DMM URI bridge: %s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+[[ -d "$PREFIX/drive_c" ]] || fail "Bottle directory not found: $PREFIX"
+command -v flatpak >/dev/null 2>&1 || fail 'flatpak command is unavailable'
+flatpak info "$APPID" >/dev/null 2>&1 || fail 'Bottles Flatpak is not installed'
+
+# Check the running Windows process is attached to the selected Bottle.
+PID=''
+for proc in /proc/[0-9]*; do
+    [[ -r "$proc/cmdline" && -r "$proc/environ" ]] || continue
+    exe_name=$(tr '\0' '\n' < "$proc/cmdline" 2>/dev/null | head -n 1)
+    [[ "${exe_name,,}" == *dmmgameplayer.exe* ]] || continue
+    args=$(tr '\0' '\n' < "$proc/cmdline" 2>/dev/null)
+    [[ "$args" == *'--type='* || "$args" == *'dmmgameplayer://'* ]] && continue
+    proc_prefix=$(tr '\0' '\n' < "$proc/environ" 2>/dev/null | sed -n 's/^WINEPREFIX=//p' | head -n 1)
+    if [[ "$proc_prefix" == "$PREFIX" ]]; then
+        PID="${proc##*/}"
+        break
+    fi
+done
+[[ -n "$PID" ]] || fail "DMM main process not found in Bottle $BOTTLE; launch it in Bottles first" 3
+
+# Forward directly to the registered Windows executable. Avoid extra
+# command-line reconstruction and start.exe protocol-association hops.
+[[ -f "$PREFIX/standalone" ]] || fail 'Bottle standalone environment is missing'
+MODE=existing-sandbox-direct-wine
+
+if [[ "${1:-}" == '--check' ]]; then
+    printf 'Bottle: %s\nPrefix: %s\nDMM main PID: %s\nCLI argument mode: %s\n' \
+        "$BOTTLE" "$PREFIX" "$PID" "$MODE"
+    exit 0
+fi
+
+URI="${1:-}"
+case "$URI" in
+    dmmgameplayer://*) ;;
+    *) fail 'Invalid URI scheme' 2 ;;
+esac
+
+# Dispatch using Bottles' own Runner and Flatpak/Steam Runtime setup.
+# Bottles can include full command lines in diagnostic output; discard them
+# to avoid exposing short-lived authentication codes.
+umask 077
+LOG="$HOME/.cache/dmm-bottles-uri.log"
+mkdir -p "$HOME/.cache"
+printf '%(%Y-%m-%dT%H:%M:%S%z)T callback_len=%d bottle=%s\n' -1 "${#URI}" "$BOTTLE" >> "$LOG"
+
+printf '%(%Y-%m-%dT%H:%M:%S%z)T mode=%s target_pid=%s\n' -1 "$MODE" "$PID" >> "$LOG"
+flatpak enter "$PID" /usr/bin/env -u WINESERVERSOCKET -u WINELOADERNOEXEC -u WINEPRELOADRESERVE /usr/bin/bash -c '
+    prefix="$1"
+    uri="$2"
+    set --
+    source "$prefix/standalone" || exit 10
+    export WINEPREFIX="$prefix"
+    export WINEDEBUG=-all
+    runner="$HOME/.var/app/com.usebottles.bottles/data/bottles/runners/DW-Proton Latest"
+    [[ -x "$runner/files/bin/wine" ]] || exit 11
+    exec "$runner/files/bin/wine" "C:\\Program Files\\DMMGamePlayer\\DMMGamePlayer.exe" "$uri"
+' dmm-uri-bridge "$PREFIX" "$URI" >/dev/null 2>&1
+status=$?
+printf '%(%Y-%m-%dT%H:%M:%S%z)T dispatch_exit=%d\n' -1 "$status" >> "$LOG"
+exit "$status"
