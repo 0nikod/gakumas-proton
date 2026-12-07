@@ -1,5 +1,7 @@
 # 如何在 Linux 下运行《学园偶像大师》游戏
 
+**简体中文** · [English](README.en.md) · [日本語](README.ja.md)
+
 ![演示图片](images/example.jpg)
 
 ## 那么你要改什么呢？
